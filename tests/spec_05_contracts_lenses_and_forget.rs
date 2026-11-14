@@ -240,3 +240,63 @@ fn test_cryptographic_erasure_forget() {
         "scrubbed operation payload must be physically zeroed"
     );
 }
+
+#[test]
+fn test_subject_keystore_persists_across_restarts_until_forget() {
+    let dir = TempDir::new().unwrap();
+    let kp = KeyPair::from_seed([89u8; 32]);
+    let stream = StreamId::new("restart_gdpr_stream");
+    let subject = SubjectId::new("carol_secret_id");
+    let secret = "CAROL_PRIVATE_TOKEN_XYZ";
+
+    {
+        let storage = DiskStorage::open(dir.path()).unwrap();
+        let mut db = TallyDb::new(storage, kp.clone());
+        db.set_time_ms(10_000);
+        db.install_contract(&stream, notes_contract_v1(), None)
+            .unwrap();
+        db.append(
+            &stream,
+            "upsert_note",
+            MutationPayload::new("notes", "carol_note")
+                .with_subject(subject.clone())
+                .with_op("title", FieldMutation::Set(Value::Text("Carol Note".into())))
+                .with_op("author_info", FieldMutation::Set(Value::Text(secret.into()))),
+            None,
+        )
+        .unwrap();
+    }
+
+    // Reopen from disk in a brand new TallyDb (no shared in-memory keystore):
+    // persisted subject key allows decrypting the sensitive field!
+    {
+        let storage = DiskStorage::open(dir.path()).unwrap();
+        let mut db = TallyDb::new(storage, kp.clone());
+        let (rows, _) = db
+            .query(&stream, "note_by_id", QueryParams::Pk("carol_note".into()))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].fields.get("author_info"),
+            Some(&Value::Text(secret.into()))
+        );
+
+        // Now execute forget across restart boundary
+        assert_eq!(db.forget(&subject).unwrap(), 1);
+    }
+
+    // Reopen a third time: key must remain deleted and sensitive secret unrecoverable
+    {
+        let storage = DiskStorage::open(dir.path()).unwrap();
+        assert!(storage.load_subject_keys().unwrap().get(&subject).is_none());
+        let db = TallyDb::new(storage, kp);
+        let (rows, _) = db
+            .query(&stream, "note_by_id", QueryParams::Pk("carol_note".into()))
+            .unwrap();
+        assert_ne!(
+            rows[0].fields.get("author_info"),
+            Some(&Value::Text(secret.into()))
+        );
+        assert_eq!(db.verify_stream_integrity(&stream).unwrap(), 2);
+    }
+}

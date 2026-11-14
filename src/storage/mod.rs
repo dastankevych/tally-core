@@ -53,6 +53,8 @@ pub struct StorageWriteBatch {
     pub row_updates: BTreeMap<(StreamId, String, String), ProjectedRow>,
     /// Text tokens indexed per `(stream, table, pk) -> full searchable text`.
     pub fts_updates: BTreeMap<(StreamId, String, String), String>,
+    /// Local subject encryption keys persisted atomically with encrypted sensitive writes.
+    pub subject_keys_to_put: BTreeMap<SubjectId, [u8; 32]>,
 }
 
 /// Storage Engine Abstraction separating protocol/CRDT/UCAN logic from physical persistence.
@@ -92,6 +94,7 @@ pub trait StorageBackend: Send + Sync {
     fn dump_projection_bytes(&self, stream: &StreamId) -> Result<Vec<u8>>;
     fn rebuild_projections(&mut self, stream: &StreamId) -> Result<()>;
     fn scrub_subject_payloads(&mut self, subject: &SubjectId) -> Result<usize>;
+    fn load_subject_keys(&self) -> Result<BTreeMap<SubjectId, [u8; 32]>>;
     fn compact_stream(
         &mut self,
         stream: &StreamId,

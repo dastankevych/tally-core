@@ -17,6 +17,22 @@ impl SubjectKeyStore {
         Self::default()
     }
 
+    pub fn from_map(keys: BTreeMap<SubjectId, [u8; 32]>) -> Self {
+        Self {
+            keys: RwLock::new(keys),
+        }
+    }
+
+    pub fn merge_from(&self, keys: BTreeMap<SubjectId, [u8; 32]>) {
+        if keys.is_empty() {
+            return;
+        }
+        let mut guard = self.keys.write();
+        for (subj, k) in keys {
+            guard.entry(subj).or_insert(k);
+        }
+    }
+
     /// Returns existing 256-bit key for `subject` or generates and stores a new one.
     pub fn get_or_create_key(&self, subject: &SubjectId) -> [u8; 32] {
         {

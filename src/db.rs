@@ -48,12 +48,17 @@ impl<S: StorageBackend> TallyDb<S> {
             }
         }
 
+        let keystore = match storage.load_subject_keys() {
+            Ok(keys) => Arc::new(SubjectKeyStore::from_map(keys)),
+            Err(_) => Arc::new(SubjectKeyStore::new()),
+        };
+
         Self {
             storage,
             identity,
             clock: HlcClock::new(node_id),
             lenses,
-            keystore: Arc::new(SubjectKeyStore::new()),
+            keystore,
             authority: None,
             orphan_buffer: BTreeMap::new(),
             author_seqs: BTreeMap::new(),
@@ -74,6 +79,9 @@ impl<S: StorageBackend> TallyDb<S> {
     }
 
     pub fn with_keystore(mut self, keystore: Arc<SubjectKeyStore>) -> Self {
+        if let Ok(stored) = self.storage.load_subject_keys() {
+            keystore.merge_from(stored);
+        }
         self.keystore = keystore;
         self
     }
@@ -356,6 +364,7 @@ impl<S: StorageBackend> TallyDb<S> {
         }
 
         // Encrypt any `sensitive: true` fields with the subject's AES-256-GCM key
+        let mut encrypted_subject_key = None;
         if let Some(subj) = &payload.subject {
             if let Some(table_schema) = active_contract.tables.get(&payload.table) {
                 for (fname, mutation) in payload.ops.iter_mut() {
@@ -365,6 +374,9 @@ impl<S: StorageBackend> TallyDb<S> {
                                 let (nonce, ciphertext) =
                                     self.keystore.encrypt_value(subj, plain_val)?;
                                 *mutation = FieldMutation::EncryptedSensitive { nonce, ciphertext };
+                                if let Some(key_bytes) = self.keystore.get_key(subj) {
+                                    encrypted_subject_key = Some((subj.clone(), key_bytes));
+                                }
                             }
                         }
                     }
@@ -407,6 +419,9 @@ impl<S: StorageBackend> TallyDb<S> {
         batch
             .fts_updates
             .insert((stream.clone(), payload.table, payload.pk), fts_text);
+        if let Some((subj, key_bytes)) = encrypted_subject_key {
+            batch.subject_keys_to_put.insert(subj, key_bytes);
+        }
 
         self.storage.apply_batch(batch)?;
         Ok(id)

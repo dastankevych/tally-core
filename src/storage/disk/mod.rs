@@ -224,6 +224,10 @@ impl DiskStorage {
         format!("snap_covered:{}", stream.as_str()).into_bytes()
     }
 
+    fn meta_subject_key(subject: &SubjectId) -> Vec<u8> {
+        format!("subj_key:{}", subject.0.as_str()).into_bytes()
+    }
+
     fn load_snap_covered(&self, stream: &StreamId) -> Result<BTreeSet<OpId>> {
         match self.sys_meta.get(&Self::meta_snap_covered_key(stream))? {
             Some(bytes) => bincode::deserialize(&bytes)
@@ -280,6 +284,11 @@ impl DiskStorage {
             let bytes =
                 bincode::serialize(lens).map_err(|e| TallyError::Serialization(e.to_string()))?;
             self.sys_meta.put(&key, &bytes)?;
+        }
+
+        for (subject, key_bytes) in &batch.subject_keys_to_put {
+            self.sys_meta
+                .put(&Self::meta_subject_key(subject), key_bytes)?;
         }
 
         self.sys_meta.flush(fsync)?;
@@ -684,7 +693,30 @@ impl StorageBackend for DiskStorage {
             bt.flush(fsync)?;
         }
 
+        let skey = Self::meta_subject_key(subject);
+        if self.sys_meta.get(&skey)?.is_some() {
+            self.sys_meta.put(&skey, &[0u8; 32])?;
+            self.sys_meta.delete(&skey)?;
+            self.sys_meta.flush(true)?;
+        }
+
         Ok(scrubbed_count)
+    }
+
+    fn load_subject_keys(&self) -> Result<BTreeMap<SubjectId, [u8; 32]>> {
+        let mut out = BTreeMap::new();
+        for (k, v) in self.sys_meta.scan_prefix(b"subj_key:")? {
+            if v.len() == 32 {
+                if let Ok(s) = std::str::from_utf8(&k) {
+                    if let Some(subj_str) = s.strip_prefix("subj_key:") {
+                        let mut key = [0u8; 32];
+                        key.copy_from_slice(&v);
+                        out.insert(SubjectId::new(subj_str), key);
+                    }
+                }
+            }
+        }
+        Ok(out)
     }
 
     fn compact_stream(

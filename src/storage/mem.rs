@@ -28,6 +28,7 @@ pub struct MemStorage {
     rows: BTreeMap<(StreamId, String, String), ProjectedRow>,
     fts_docs: BTreeMap<(StreamId, String, String), String>,
     snapshots: BTreeMap<StreamId, SnapshotBundle>,
+    subject_keys: BTreeMap<SubjectId, [u8; 32]>,
 }
 
 impl MemStorage {
@@ -150,6 +151,9 @@ impl StorageBackend for MemStorage {
         }
         for ((stream, table, pk), text) in batch.fts_updates {
             self.fts_docs.insert((stream, table, pk), text);
+        }
+        for (subject, key) in batch.subject_keys_to_put {
+            self.subject_keys.insert(subject, key);
         }
         Ok(())
     }
@@ -316,7 +320,16 @@ impl StorageBackend for MemStorage {
                 }
             }
         }
+        if let Some(mut old_key) = self.subject_keys.remove(subject) {
+            for b in &mut old_key {
+                unsafe { std::ptr::write_volatile(b, 0) };
+            }
+        }
         Ok(count)
+    }
+
+    fn load_subject_keys(&self) -> Result<BTreeMap<SubjectId, [u8; 32]>> {
+        Ok(self.subject_keys.clone())
     }
 
     fn compact_stream(
