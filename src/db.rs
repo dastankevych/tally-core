@@ -1,6 +1,8 @@
 use crate::auth::{verify_ucan_chain, KeyPair, UcanToken};
 use crate::claim::{ClaimAuthority, ClaimStatus};
-use crate::contract::{ContractDef, MutationPayload, NamedQueryDef, QueryParams};
+use crate::contract::{
+    ConsistencyLevel, ContractDef, MutationPayload, NamedQueryDef, QueryParams,
+};
 use crate::crdt::FieldMutation;
 use crate::crypto_erasure::SubjectKeyStore;
 use crate::error::{Result, TallyError};
@@ -100,6 +102,34 @@ impl<S: StorageBackend> TallyDb<S> {
 
     pub fn storage_mut(&mut self) -> &mut S {
         &mut self.storage
+    }
+
+    fn enforce_claim_holder(
+        &self,
+        stream: &StreamId,
+        pk: &str,
+        author: &DidKey,
+        require_authority: bool,
+    ) -> Result<()> {
+        let Some(auth) = &self.authority else {
+            if require_authority {
+                return Err(TallyError::ClaimError(
+                    "claimed consistency requires a configured ClaimAuthority".into(),
+                ));
+            }
+            return Ok(());
+        };
+        match auth.holder(stream, pk) {
+            Some(ref holder) if holder == author => Ok(()),
+            Some(holder) => Err(TallyError::ClaimError(format!(
+                "key '{}' in stream '{}' is claimed by {}",
+                pk, stream, holder
+            ))),
+            None => Err(TallyError::ClaimError(format!(
+                "key '{}' in stream '{}' must be claimed via db.claim() before writing",
+                pk, stream
+            ))),
+        }
     }
 
     pub fn register_lens(&mut self, lens: SchemaLens) -> Result<()> {
@@ -321,6 +351,9 @@ impl<S: StorageBackend> TallyDb<S> {
             .get_active_contract(stream)?
             .ok_or_else(|| TallyError::UnknownContract(stream.to_string()))?;
         active_contract.validate_mutation(kind, &payload)?;
+        if active_contract.consistency == ConsistencyLevel::Claimed {
+            self.enforce_claim_holder(stream, &payload.pk, self.did(), true)?;
+        }
 
         // Encrypt any `sensitive: true` fields with the subject's AES-256-GCM key
         if let Some(subj) = &payload.subject {
@@ -472,6 +505,11 @@ impl<S: StorageBackend> TallyDb<S> {
 
     /// Computes operations in `stream` missing from `remote_heads`.
     pub fn missing(&self, stream: &StreamId, remote_heads: &Frontier) -> Result<Vec<RawOp>> {
+        if let Some(active) = self.storage.get_active_contract(stream)? {
+            if active.consistency == ConsistencyLevel::Local {
+                return Ok(Vec::new());
+            }
+        }
         let all_ops = self.storage.scan_stream_ops(stream, 0)?;
         if remote_heads.is_empty() {
             return Ok(all_ops);
@@ -706,6 +744,13 @@ impl<S: StorageBackend> TallyDb<S> {
                     .get_active_contract(&hdr.stream)?
                     .ok_or_else(|| TallyError::UnknownContract(hdr.stream.to_string()))?;
 
+                if active_contract.consistency == ConsistencyLevel::Local && &hdr.author != self.did()
+                {
+                    return Err(TallyError::Unauthorized(
+                        "cannot ingest remote data ops for a Local-consistency contract".into(),
+                    ));
+                }
+
                 if !op.scrubbed {
                     let raw_payload: MutationPayload = bincode::deserialize(&op.payload)
                         .map_err(|e| TallyError::Serialization(e.to_string()))?;
@@ -719,6 +764,14 @@ impl<S: StorageBackend> TallyDb<S> {
                     } else {
                         (kind_name.clone(), raw_payload)
                     };
+                    if active_contract.consistency == ConsistencyLevel::Claimed {
+                        self.enforce_claim_holder(
+                            &hdr.stream,
+                            &eff_payload.pk,
+                            &hdr.author,
+                            false,
+                        )?;
+                    }
 
                     let existing_row = self.storage.get_row(
                         &hdr.stream,

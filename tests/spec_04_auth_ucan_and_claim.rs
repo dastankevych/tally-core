@@ -1,8 +1,9 @@
 use std::sync::Arc;
 use std::thread;
 use tally_core::{
-    notes_contract_v1, Action, Capability, ClaimAuthority, ClaimStatus, FieldMutation, KeyPair,
-    MemStorage, MutationPayload, QueryParams, StorageBackend, StreamId, TallyDb, TallyError,
+    notes_contract_v1, Action, Capability, ClaimAuthority, ClaimStatus, ConsistencyLevel,
+    ContractDef, FieldDef, FieldMutation, KeyPair, MemStorage, MergeRule, MutationPayload,
+    NamedQueryDef, QueryParams, StorageBackend, StreamId, TableSchema, TallyDb, TallyError,
     UcanToken, Value,
 };
 
@@ -279,4 +280,158 @@ fn test_linearizable_claimed_concurrent_contention() {
             _ => unreachable!(),
         }
     }
+}
+
+fn claimed_handles_contract() -> ContractDef {
+    ContractDef::new("handles", 1, ConsistencyLevel::Claimed)
+        .with_table(
+            TableSchema::new("handles", "handle")
+                .with_field(FieldDef::new("display_name", MergeRule::Lww)),
+        )
+        .with_kind("register_handle")
+        .with_query(
+            "by_handle",
+            NamedQueryDef::ByPk {
+                table: "handles".into(),
+            },
+        )
+}
+
+fn local_prefs_contract() -> ContractDef {
+    ContractDef::new("prefs", 1, ConsistencyLevel::Local)
+        .with_table(
+            TableSchema::new("prefs", "key").with_field(FieldDef::new("val", MergeRule::Lww)),
+        )
+        .with_kind("set_pref")
+        .with_query(
+            "by_key",
+            NamedQueryDef::ByPk {
+                table: "prefs".into(),
+            },
+        )
+}
+
+#[test]
+fn test_claimed_consistency_enforces_claim_holder() {
+    let authority = Arc::new(ClaimAuthority::new());
+    let kp_alice = KeyPair::from_seed([221u8; 32]);
+    let kp_bob = KeyPair::from_seed([222u8; 32]);
+    let kp_offline = KeyPair::from_seed([223u8; 32]);
+    let stream = StreamId::new("claimed_handles");
+
+    let mut alice = TallyDb::new(MemStorage::new(), kp_alice.clone())
+        .with_claim_authority(Arc::clone(&authority));
+    alice.set_time_ms(10_000);
+    alice
+        .install_contract(&stream, claimed_handles_contract(), None)
+        .unwrap();
+
+    // Grant Bob append permission so only the claim guard differentiates Alice vs Bob
+    let ucan_bob = UcanToken::issue(
+        &kp_alice,
+        kp_bob.did().clone(),
+        stream.clone(),
+        vec![Capability::append_any()],
+        1_000_000,
+        None,
+    );
+    alice.delegate(ucan_bob.clone(), None).unwrap();
+
+    // Writing without claiming first must be rejected
+    let unclaimed_err = alice.append(
+        &stream,
+        "register_handle",
+        MutationPayload::new("handles", "@alice")
+            .with_op("display_name", FieldMutation::Set(Value::Text("Alice".into()))),
+        None,
+    );
+    assert!(matches!(unclaimed_err, Err(TallyError::ClaimError(_))));
+
+    // Node without ClaimAuthority cannot append to a Claimed contract
+    let mut offline = TallyDb::new(MemStorage::new(), kp_offline.clone());
+    offline.set_time_ms(10_500);
+    offline
+        .install_contract(&stream, claimed_handles_contract(), None)
+        .unwrap();
+    let offline_err = offline.append(
+        &stream,
+        "register_handle",
+        MutationPayload::new("handles", "@off")
+            .with_op("display_name", FieldMutation::Set(Value::Text("Off".into()))),
+        None,
+    );
+    assert!(matches!(offline_err, Err(TallyError::ClaimError(_))));
+
+    // Alice claims `@alice`, Bob loses claim and cannot write under `@alice`
+    assert_eq!(alice.claim(&stream, "@alice").unwrap(), ClaimStatus::Granted);
+    alice
+        .append(
+            &stream,
+            "register_handle",
+            MutationPayload::new("handles", "@alice")
+                .with_op("display_name", FieldMutation::Set(Value::Text("Alice".into()))),
+            None,
+        )
+        .unwrap();
+
+    let mut bob = TallyDb::new(MemStorage::new(), kp_bob.clone())
+        .with_claim_authority(Arc::clone(&authority));
+    bob.set_time_ms(11_000);
+    bob.ingest(alice.missing(&stream, &Default::default()).unwrap())
+        .unwrap();
+
+    assert!(matches!(
+        bob.claim(&stream, "@alice").unwrap(),
+        ClaimStatus::Taken { .. }
+    ));
+    let bob_write_err = bob.append(
+        &stream,
+        "register_handle",
+        MutationPayload::new("handles", "@alice")
+            .with_op("display_name", FieldMutation::Set(Value::Text("Hijack".into()))),
+        Some(ucan_bob.cid),
+    );
+    assert!(matches!(bob_write_err, Err(TallyError::ClaimError(_))));
+}
+
+#[test]
+fn test_local_consistency_never_replicates() {
+    let kp_device1 = KeyPair::from_seed([231u8; 32]);
+    let kp_device2 = KeyPair::from_seed([232u8; 32]);
+    let stream = StreamId::new("local_device_prefs");
+
+    let mut dev1 = TallyDb::new(MemStorage::new(), kp_device1.clone());
+    dev1.set_time_ms(5_000);
+    dev1.install_contract(&stream, local_prefs_contract(), None)
+        .unwrap();
+    dev1.append(
+        &stream,
+        "set_pref",
+        MutationPayload::new("prefs", "theme")
+            .with_op("val", FieldMutation::Set(Value::Text("dark".into()))),
+        None,
+    )
+    .unwrap();
+
+    // Local queries work normally on dev1
+    let (rows, _) = dev1
+        .query(&stream, "by_key", QueryParams::Pk("theme".into()))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].fields.get("val"), Some(&Value::Text("dark".into())));
+
+    // Local stream refuses to export ops in missing()
+    assert!(dev1
+        .missing(&stream, &Default::default())
+        .unwrap()
+        .is_empty());
+
+    // Even if ops were manually serialized/extracted from dev1 storage, another peer refuses ingest of remote Local data ops
+    let mut dev2 = TallyDb::new(MemStorage::new(), kp_device2);
+    dev2.set_time_ms(6_000);
+    let raw_ops = dev1.storage().scan_stream_ops(&stream, 0).unwrap();
+    assert_eq!(raw_ops.len(), 2);
+    let report = dev2.ingest(raw_ops).unwrap();
+    assert_eq!(report.applied, 1); // contract op itself
+    assert_eq!(report.rejected, 1); // remote Local data op must be rejected
 }
