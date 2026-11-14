@@ -205,3 +205,89 @@ fn test_blind_http_relay_end_to_end() {
         db_b.dump_projection_bytes(&stream).unwrap()
     );
 }
+
+#[test]
+fn test_divergent_replicas_sync_locator_avoids_resending_shared_history() {
+    let kp_a = KeyPair::from_seed([61u8; 32]);
+    let kp_b = KeyPair::from_seed([62u8; 32]);
+    let stream = StreamId::new("divergent_stream");
+
+    let mut a = TallyDb::new(MemStorage::new(), kp_a.clone());
+    let mut b = TallyDb::new(MemStorage::new(), kp_b.clone());
+    a.set_time_ms(1_000);
+    a.install_contract(&stream, notes_contract_v1(), None).unwrap();
+    let ucan_b = UcanToken::issue(
+        &kp_a,
+        kp_b.did().clone(),
+        stream.clone(),
+        vec![Capability::append_any()],
+        u64::MAX,
+        None,
+    );
+    a.delegate(ucan_b.clone(), None).unwrap();
+
+    // 200 shared baseline ops
+    for i in 0..200u64 {
+        a.set_time_ms(2_000 + i);
+        a.append(
+            &stream,
+            "upsert_note",
+            MutationPayload::new("notes", format!("shared_{}", i % 20))
+                .with_op("title", FieldMutation::Set(Value::Text(format!("Shared {}", i))))
+                .with_op("view_count", FieldMutation::CounterAdd(1)),
+            None,
+        )
+        .unwrap();
+    }
+    b.set_time_ms(3_000);
+    b.ingest(a.missing(&stream, &Default::default()).unwrap()).unwrap();
+
+    // Both peers diverge offline with 40 local ops each
+    for i in 0..40u64 {
+        a.set_time_ms(10_000 + i);
+        a.append(
+            &stream,
+            "upsert_note",
+            MutationPayload::new("notes", format!("a_note_{}", i))
+                .with_op("title", FieldMutation::Set(Value::Text(format!("A {}", i)))),
+            None,
+        )
+        .unwrap();
+
+        b.set_time_ms(10_050 + i);
+        b.append(
+            &stream,
+            "upsert_note",
+            MutationPayload::new("notes", format!("b_note_{}", i))
+                .with_op("title", FieldMutation::Set(Value::Text(format!("B {}", i)))),
+            Some(ucan_b.cid),
+        )
+        .unwrap();
+    }
+
+    let loc_a = a.sync_locator(&stream).unwrap();
+    let loc_b = b.sync_locator(&stream).unwrap();
+    assert!(loc_a.len() < 32 && loc_b.len() < 32);
+
+    let delta_a_to_b = a.missing(&stream, &loc_b).unwrap();
+    let delta_b_to_a = b.missing(&stream, &loc_a).unwrap();
+
+    // Using sync_locator must transfer only divergent ops + tiny boundary, NOT all 200+ shared ops
+    assert!(
+        delta_a_to_b.len() < 80,
+        "expected < 80 ops transferred from A->B, got {}",
+        delta_a_to_b.len()
+    );
+    assert!(
+        delta_b_to_a.len() < 80,
+        "expected < 80 ops transferred from B->A, got {}",
+        delta_b_to_a.len()
+    );
+
+    b.ingest(delta_a_to_b).unwrap();
+    a.ingest(delta_b_to_a).unwrap();
+    assert_eq!(
+        a.dump_projection_bytes(&stream).unwrap(),
+        b.dump_projection_bytes(&stream).unwrap()
+    );
+}

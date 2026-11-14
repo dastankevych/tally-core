@@ -518,6 +518,32 @@ impl<S: StorageBackend> TallyDb<S> {
         self.storage.get_heads(stream)
     }
 
+    /// Builds a compact (~O(log N) hashes) causal ancestor locator containing current `heads`
+    /// plus exponentially backed-off historical operation IDs so offline-divergent peers avoid
+    /// re-sending shared prefixes in `missing()`.
+    pub fn sync_locator(&self, stream: &StreamId) -> Result<Frontier> {
+        let mut locator = self.storage.get_heads(stream)?;
+        let headers = self.storage.scan_stream_headers(stream)?;
+        if headers.is_empty() {
+            return Ok(locator);
+        }
+        let len = headers.len();
+        let mut step = 1usize;
+        let mut offset = 0usize;
+        while offset < len {
+            let idx = len - 1 - offset;
+            locator.insert(headers[idx].id);
+            if offset < 8 {
+                offset += 1;
+            } else {
+                offset = offset.saturating_add(step);
+                step = step.saturating_mul(2);
+            }
+        }
+        locator.insert(headers[0].id);
+        Ok(locator)
+    }
+
     /// Computes operations in `stream` missing from `remote_heads`.
     pub fn missing(&self, stream: &StreamId, remote_heads: &Frontier) -> Result<Vec<RawOp>> {
         if let Some(active) = self.storage.get_active_contract(stream)? {
